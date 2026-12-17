@@ -690,7 +690,46 @@ def gpu_memory_used_mb(device: torch.device) -> float:
     return (total - free) / 1e6
 
 
-DATASET_CHOICES = ("gaussian", "8gaussians", "half_moon", "two_rings")
+# Real data: matching problems between cell-type pools of PBMC3k (processed: scaled highly
+# variable genes), in the first d principal components, randomly rotated. Source and target pools
+# per problem; ("CD4 T cells", 0) and ("CD4 T cells", 1) are two fixed disjoint halves of one type.
+PBMC3K_PROBLEMS = {
+    "pbmc3k_p1": (("CD4 T cells", 0), ("CD4 T cells", 1)),
+    "pbmc3k_p2": ("CD4 T cells", "CD8 T cells"),
+    "pbmc3k_p3": ("CD14+ Monocytes", "B cells"),
+    "pbmc3k_p4": ("CD14+ Monocytes", "CD4 T cells"),
+    "pbmc3k_p5": ("CD14+ Monocytes", "NK cells"),
+}
+PBMC3K_PATH = Path(os.environ.get("SINKSLOT_PBMC3K", Path.home() / ".cache" / "sinkslot" / "pbmc3k_pca.npz"))
+
+DATASET_CHOICES = ("gaussian", "8gaussians", "half_moon", "two_rings") + tuple(PBMC3K_PROBLEMS)
+_real_pools: Dict[Tuple[str, int, bool], "np.ndarray"] = {}
+
+
+def real_pool(dataset: str, d: int, target: bool):
+    """(pool size, d) float32 array of one side of a real-data problem: the first d principal
+    components, rotated by a fixed random orthogonal matrix (seeded by d)."""
+    import numpy as np
+
+    key = (dataset, d, target)
+    if key not in _real_pools:
+        if not PBMC3K_PATH.exists():
+            raise FileNotFoundError(f"{PBMC3K_PATH} not found: run scripts/prepare_pbmc3k.py "
+                                    "(or set SINKSLOT_PBMC3K to its output)")
+        z = np.load(PBMC3K_PATH, allow_pickle=True)
+        scores, labels = z["scores"], z["labels"]
+        if d > scores.shape[1]:
+            raise ValueError(f"{dataset}: d={d} exceeds the {scores.shape[1]} stored components")
+        spec = PBMC3K_PROBLEMS[dataset][1 if target else 0]
+        if isinstance(spec, tuple):
+            name, half = spec
+            idx = np.random.default_rng(999).permutation(np.flatnonzero(labels == name))
+            idx = np.array_split(idx, 2)[half]
+        else:
+            idx = np.flatnonzero(labels == spec)
+        q, r = np.linalg.qr(np.random.default_rng(10_000 + d).standard_normal((d, d)))
+        _real_pools[key] = (scores[idx, :d] @ (q * np.sign(np.diag(r)))).astype(np.float32)
+    return _real_pools[key]
 
 _EIGHT_GAUSSIANS_RADIUS = 2.0
 _EIGHT_GAUSSIANS_STD = 0.18
@@ -723,9 +762,20 @@ def sample_point_cloud(
     dataset="two_rings": concentric noisy rings sharing a center, source
     radius 1.0 (target=False) vs target radius 2.0 (target=True). Only the
     first 2 dims carry ring structure; any remaining dims are i.i.d. noise.
+
+    dataset="pbmc3k_p1" ... "pbmc3k_p5": real cells (see PBMC3K_PROBLEMS), n drawn
+    without replacement from the source (target=False) or target pool.
     """
     if dataset == "gaussian":
         return torch.randn(n, d, device=device, dtype=torch.float32)
+
+    if dataset in PBMC3K_PROBLEMS:
+        pool = real_pool(dataset, d, target)
+        if n > len(pool):
+            raise ValueError(f"{dataset}: n={n} exceeds the {len(pool)} cells of the "
+                             f"{'target' if target else 'source'} pool")
+        idx = torch.randperm(len(pool), device=device)[:n].cpu().numpy()
+        return torch.as_tensor(pool[idx], device=device)
 
     if dataset not in DATASET_CHOICES:
         raise ValueError(f"Unknown dataset: {dataset!r}. Choices: {DATASET_CHOICES}")
@@ -2958,7 +3008,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--dataset", choices=DATASET_CHOICES, default="gaussian",
-        help="Synthetic point cloud to benchmark against. Not applied to OTT-JAX "
+        help="Point cloud to benchmark against (synthetic, or pbmc3k_p*). Not applied to OTT-JAX "
              "(draws its own point cloud via JAX's RNG). Default: gaussian.",
     )
     parser.add_argument("--no-srot", action="store_true", help="Skip SROT benchmarks.")
