@@ -15,6 +15,8 @@ exact correction to compare against.
 The exact correction is A = B^{-1}, t = -B^{-1} c, so recovery is measured directly:
   map_err    ||A B - I||_F / sqrt(d)
   shift_err  ||A c + t|| (the data have unit mean squared norm)
+  ab_scale   geometric mean of the singular values of A B (1 for the exact correction; below 1
+             when T contracts the data)
   w2         exact W2^2 between EVAL_POINTS corrected source cells and EVAL_POINTS reference cells
 every EVAL_EVERY steps; `w2_floor` is the same distance before the distortion.
 One JSON line per (d, seed, L, eps_rel) run in OUTPUT_DIR/alignment.jsonl, with the
@@ -78,6 +80,7 @@ def run(d, seed, L, eps_rel, steps, device):
         return dict(
             map_err=float(torch.linalg.norm(A @ B_t - eye) / math.sqrt(d)),
             shift_err=float(torch.linalg.norm(A @ c_t + t_)),
+            ab_scale=float(torch.linalg.svdvals(A @ B_t).log().mean().exp()),
             w2=data.exact_w2(Xs[ev_s] @ A.T + t_, Xr[ev_r]),
         )
 
@@ -88,7 +91,9 @@ def run(d, seed, L, eps_rel, steps, device):
     return dict(d=d, seed=seed, L=L, eps_rel=eps_rel, eps=eps,
                 median_sqdist=med, steps=steps, lr=LR, batch=cfg.BATCH, scale=SCALE,
                 w2_floor=floor, w2_final=last["w2"], map_err_final=last["map_err"],
-                shift_err_final=last["shift_err"], **summarise(traj, stop), traj=traj)
+                shift_err_final=last["shift_err"],
+                ab_singular_values=torch.linalg.svdvals(A @ B_t).tolist(),
+                A_final=A.tolist(), t_final=t_.tolist(), **summarise(traj, stop), traj=traj)
 
 
 def main():
