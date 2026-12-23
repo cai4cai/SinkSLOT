@@ -54,12 +54,15 @@ def eot_divergence(X_t, Y_t, a_t, b_t, eps, n_iters):
 
 
 def srot_divergence(X, Y, a, b, eps, L, seed, n_iters, gamma):
-    """Surrogate <C, P_XY> - <C, P_XX> / 2 whose gradient in X is the envelope-theorem gradient of
-    the debiased SROT divergence (Nguyen 2026, Def. 2); the Y-Y term does not depend on X.
+    """Debiased SROT divergence OT(X, Y) - OT(X, X) / 2 - OT(Y, Y) / 2 (Nguyen 2026, Def. 2), each
+    term <C, P> + eps KL(P | R) with the dense reference R = (1 - gamma) P^SOT + gamma a b^T on every
+    pair (P^SOT from sot_plan_coo, the same slices as SinkSLOT).
 
-    Each plan solves SROT with the dense reference (1 - gamma) P^SOT + gamma a b^T on every pair
-    (P^SOT from sot_plan_coo, the same slices as SinkSLOT) by n_iters log-domain Sinkhorn
-    iterations, without gradient tracking; only the cost is differentiated.
+    Each term is POT's `solve` with the cost C - eps log(R / a b^T) and reference a b^T, which has the
+    same objective since R and a b^T both have total mass 1. (`solve`'s own `c` argument is not
+    passed to its Sinkhorn solver, so it cannot be used for R.) Exactly n_iters log-domain Sinkhorn
+    iterations per term; grad="envelope" holds the plan fixed and differentiates only C, with R
+    computed from detached points.
     """
     def term(Xp, Yp, ap, bp):
         with torch.no_grad():
@@ -67,17 +70,14 @@ def srot_divergence(X, Y, a, b, eps, L, seed, n_iters, gamma):
             ref = torch.zeros(len(ap), len(bp), dtype=Xp.dtype, device=Xp.device)
             ref.index_put_((rows, cols), S, accumulate=True)
             ref = (1.0 - gamma) * ref + gamma * torch.outer(ap, bp)
-            log_k = ref.log() - torch.cdist(Xp, Yp) ** 2 / eps
-            log_a, log_b = ap.log(), bp.log()
-            f, g = torch.zeros_like(ap), torch.zeros_like(bp)
-            for _ in range(n_iters):
-                f = log_a - torch.logsumexp(log_k + g[None, :], dim=1)
-                g = log_b - torch.logsumexp(log_k + f[:, None], dim=0)
-            plan = (log_k + f[:, None] + g[None, :]).exp()
-        cost = ((Xp[:, None, :] - Yp[None, :, :]) ** 2).sum(-1)  # finite gradient at x_i = y_j, unlike cdist
-        return (plan * cost).sum()
+            shift = -eps * (ref / torch.outer(ap, bp)).log()
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Sinkhorn did not converge")
+            res = ot.solve(ot.dist(Xp, Yp) + shift, ap, bp, reg=eps, max_iter=n_iters, tol=-1.0,
+                           grad="envelope")
+        return res.value
 
-    return term(X, Y, a, b) - 0.5 * term(X, X, a, a)
+    return term(X, Y, a, b) - 0.5 * term(X, X, a, a) - 0.5 * term(Y, Y, b, b)
 
 DATA_DIR = Path(__file__).parent / "data"
 OUT_DIR = Path(__file__).parent / "outputs"
