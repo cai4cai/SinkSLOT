@@ -1,8 +1,9 @@
 """Gradient flow, blob -> crescent, for SOT, EOT, SROT and SinkSLOT; one figure per eps.
 
-    python -m gradient_flow.run
+    python -m gradient_flow.run [--dtype float64]
 
-Each step moves the source points by X <- X - LR * N * grad_X D(X, Y), in float64 on CPU or CUDA:
+Each step moves the source points by X <- X - LR * N * grad_X D(X, Y), in float64 on CPU or CUDA
+(see `--dtype` below):
   * SOT (Bonneel et al., 2015): sliced W2 (`ot.sliced_wasserstein_distance`), gradient by autograd.
   * EOT (Feydy et al., 2019): debiased Sinkhorn divergence (`eot_divergence`), envelope-theorem gradient.
   * SROT (Nguyen 2026): debiased SROT divergence with the dense smoothed reference (`srot_divergence`),
@@ -14,9 +15,16 @@ fixed and differentiate only the cost.
 
 The figure shows each method (rows) at the checkpoints in STEPS (columns), labelled with the exact W2^2;
 at each intermediate checkpoint, the lowest W2^2 is in bold.
+
+`--dtype` sets every arm's precision, and with it the device. float64 (the default, as reported) runs on
+CUDA or CPU -- MPS has no float64 -- with SinkSLOT on slot_grad's torch backend. float32 runs every arm
+on the best device present (CUDA, then Apple-silicon MPS, then CPU), SinkSLOT through the fused kernels
+there (Triton on CUDA, Metal on MPS): a faster, lower-precision run. W2^2 is always evaluated in
+float64 on CPU (`exact_ot_cost`).
 """
 from __future__ import annotations
 
+import argparse
 import time
 import warnings
 from pathlib import Path
@@ -32,6 +40,7 @@ from gradient_flow.config import (
     N, STEPS, N_STEPS, LR, EPS_VALUES, MAX_ITER, L, DELTA_SROT, DATA_SCALE,
     METHOD_NAMES, ROW_LABELS,
 )
+from sinkslot.bench.devices import default_device, describe, to
 from sinkslot.gradient import slot_grad
 from sinkslot.solver import sot_plan_coo
 
@@ -82,7 +91,8 @@ def srot_divergence(X, Y, a, b, eps, L, seed, n_iters, gamma):
 DATA_DIR = Path(__file__).parent / "data"
 OUT_DIR = Path(__file__).parent / "outputs"
 DTYPE = torch.float64
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# Best device for float32 work: what every script's SinkSLOT arm runs on.
+DEVICE = default_device()
 
 
 def load_density(fname):
@@ -108,7 +118,7 @@ def draw_samples(fname, n, rng, dtype=DTYPE, device="cpu"):
     dots = grid[idx].clone()
     dots += (0.5 / h) * torch.randn(dots.shape, generator=rng, dtype=dots.dtype)
     dots *= DATA_SCALE
-    return dots.to(dtype=dtype, device=device)
+    return to(dots, device, dtype)
 
 
 def exact_ot_cost(X, Y):
@@ -120,17 +130,33 @@ def exact_ot_cost(X, Y):
     return float(ot.emd2(a, b, ot.dist(Xc, Yc, metric="sqeuclidean")))
 
 
+def _sot_projections(X):
+    """POT's slicing arguments for `X`'s device: `seed=0` as reported, except on
+    MPS, where POT's torch backend draws with a CPU generator that MPS refuses
+    -- there, the same seed-0 directions are drawn on CPU and passed in, which
+    gives the identical value (checked against seed=0 on CPU)."""
+    if X.device.type != "mps":
+        return dict(n_projections=L, seed=0)
+    cpu = torch.zeros(1, dtype=torch.float64)
+    proj = ot.sliced.get_random_projections(X.shape[1], L, seed=0,
+                                             backend=ot.backend.get_backend(cpu), type_as=cpu)
+    return dict(projections=to(proj, X.device, X.dtype))
+
+
 def run_flow(method, X0, Y, a_t, eps):
     x_i = X0.clone()
     rows = {}
     for step in range(N_STEPS + 1):
         if method == "SinkSLOT":
             x_i_d = x_i.detach()
-            g = slot_grad(x_i_d, Y, a_t, a_t, eps, L, seed=0, n_iters=MAX_ITER, backend="torch")
+            # float64 (as reported): the torch backend, the only one that runs float64.
+            # float32: backend="auto", i.e. the fused kernels on this device where it has them.
+            g = slot_grad(x_i_d, Y, a_t, a_t, eps, L, seed=0, n_iters=MAX_ITER,
+                          backend="torch" if x_i_d.dtype == torch.float64 else "auto")
         else:
             x_i.requires_grad_(True)
             if method == "SOT":
-                loss = ot.sliced_wasserstein_distance(x_i, Y, n_projections=L, p=2, seed=0)
+                loss = ot.sliced_wasserstein_distance(x_i, Y, p=2, **_sot_projections(x_i))
             elif method == "EOT":
                 loss = eot_divergence(x_i, Y, a_t, a_t, eps, n_iters=MAX_ITER)
             else:  # SROT
@@ -150,10 +176,18 @@ def run_flow(method, X0, Y, a_t, eps):
 
 
 def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--dtype", choices=("float64", "float32"), default="float64",
+                   help="precision of every arm, and so their device (float64: CUDA or CPU)")
+    dtype = getattr(torch, p.parse_args().dtype)
+    device = default_device(dtype)
+    sinkslot = "the torch backend" if dtype == torch.float64 else describe(device)
+    print(f"gradient_flow/run.py: every arm in {dtype} on {device}; SinkSLOT on {sinkslot}")
+
     rng = torch.Generator(device="cpu").manual_seed(1)
-    X0 = draw_samples(DATA_DIR / "density_a.png", N, rng, device=DEVICE)
-    Y = draw_samples(DATA_DIR / "density_b.png", N, rng, device=DEVICE)
-    a_t = torch.full((N,), 1.0 / N, dtype=DTYPE, device=DEVICE)
+    X0 = draw_samples(DATA_DIR / "density_a.png", N, rng, dtype=dtype, device=device)
+    Y = draw_samples(DATA_DIR / "density_b.png", N, rng, dtype=dtype, device=device)
+    a_t = torch.full((N,), 1.0 / N, dtype=dtype, device=device)
     colors = (10 * X0[:, 0]).cos() * (10 * X0[:, 1]).cos()
     colors = colors.detach().cpu()
 
