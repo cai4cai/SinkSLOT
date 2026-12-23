@@ -1,51 +1,32 @@
-"""Gradient flow, blob -> crescent: SOT / EOT / SROT / SinkSLOT, one compiled figure.
+"""Gradient flow, blob -> crescent, for SOT, EOT, SROT and SinkSLOT; one figure per eps.
 
     python -m gradient_flow.run [--dtype float64]
 
-Runs on CUDA, Apple-silicon MPS or CPU. The SinkSLOT arm always runs float32
-on the best device present (`DEVICE`), through the fused kernels where it has
-them (Triton on CUDA, Metal on MPS; see sinkslot/sinkhorn_solvers.py) and the
-pure-torch path otherwise (same algorithm, much slower). A CUDA GPU with
-Triton reproduces the reported numbers.
+Each step moves the source points by X <- X - LR * N * grad_X D(X, Y), in float64 on CPU or CUDA
+(see `--dtype` below):
+  * SOT (Bonneel et al., 2015): sliced W2 (`ot.sliced_wasserstein_distance`), gradient by autograd.
+  * EOT (Feydy et al., 2019): debiased Sinkhorn divergence (`eot_divergence`), envelope-theorem gradient.
+  * SROT (Nguyen 2026): debiased SROT divergence with the dense smoothed reference (`srot_divergence`),
+    envelope-theorem gradient.
+  * SinkSLOT (ours): `sinkslot.gradient.slot_grad`, the closed-form envelope-theorem gradient
+    grad_X SLOT_eps(X, Y) = 2 diag(a) (X - T_eps(X)), on its torch backend.
+The regularised arms run MAX_ITER Sinkhorn iterations per step; envelope-theorem gradients hold the plan
+fixed and differentiate only the cost.
 
-`--dtype` sets the SOT/EOT/SROT arms' precision, and with it their device:
-float64 (the default, as reported) on CUDA or CPU -- MPS has no float64 --
-or float32 on the best device, MPS included. W2^2 is always evaluated in
+The figure shows each method (rows) at the checkpoints in STEPS (columns), labelled with the exact W2^2;
+at each intermediate checkpoint, the lowest W2^2 is in bold.
+
+`--dtype` sets every arm's precision, and with it the device. float64 (the default, as reported) runs on
+CUDA or CPU -- MPS has no float64 -- with SinkSLOT on slot_grad's torch backend. float32 runs every arm
+on the best device present (CUDA, then Apple-silicon MPS, then CPU), SinkSLOT through the fused kernels
+there (Triton on CUDA, Metal on MPS): a faster, lower-precision run. W2^2 is always evaluated in
 float64 on CPU (`exact_ot_cost`).
-
-Four methods, one figure:
-  * SOT (Bonneel et al., 2015): the plain, unregularized sliced W2 distance --
-    no Sinkhorn solve at all, each projection's 1-D transport is exact (a
-    sort), so autograd through `ot.sliced_wasserstein_distance` already gives
-    the analytical gradient.
-  * EOT (Feydy et al., 2019): `sinkhorn_divergence_torch_autograd`.
-  * SROT (Nguyen 2026): `sr_sinkhorn_divergence_torch_autograd`, delta=1e-8.
-  * SinkSLOT (ours): the native solver (torch-ext/sinkslot/sinkhorn_solvers.py),
-    the exact pipeline this repo's own speed benchmarks exercise,
-    plus the closed-form envelope-theorem gradient
-    grad_X SLOT_eps(X,Y) = 2*diag(a)*(X - T_eps(X)) (see sinkslot/gradient.py).
-
-    SOT/EOT/SROT run in float64 by default (vendor/sinkhorn_methods.py, ported from a
-    sibling research repository's own copy, which has no CUDA/Triton
-    dependency). SinkSLOT runs in float32 on the Triton path: its fused cost
-    kernel accumulates in fp32 regardless of input dtype (see
-    sparse_sqeuclidean_cost's own docstring), so there is no float64 path
-    there. The pure-torch fallback (used automatically without a GPU) has no
-    such restriction and follows X/Y/a's own dtype, but this script still
-    passes fp32 either way for a like-for-like comparison across both
-    backends. In practice the float32-vs-float64 difference is invisible at
-    4-decimal reporting precision: this script's Triton-path output (W2^2 per
-    step, per method) matches a float64 reference run exactly, digit for
-    digit.
-
-Compiled figure formatting: compact vertically with no dead space between
-adjacent method rows; for every intermediate checkpoint (step > 0), the
-lowest -- i.e. best -- W2^2 across the 4 methods is bolded.
 """
 from __future__ import annotations
 
 import argparse
 import time
+import warnings
 from pathlib import Path
 
 import ot
@@ -59,11 +40,53 @@ from gradient_flow.config import (
     N, STEPS, N_STEPS, LR, EPS_VALUES, MAX_ITER, L, DELTA_SROT, DATA_SCALE,
     METHOD_NAMES, ROW_LABELS,
 )
-from gradient_flow.vendor.sinkhorn_methods import (
-    sinkhorn_divergence_torch_autograd, sr_sinkhorn_divergence_torch_autograd,
-)
 from sinkslot.bench.devices import default_device, describe, to
 from sinkslot.gradient import slot_grad
+from sinkslot.solver import sot_plan_coo
+
+
+def eot_divergence(X_t, Y_t, a_t, b_t, eps, n_iters):
+    """Debiased Sinkhorn divergence OT(X, Y) - OT(X, X) / 2 - OT(Y, Y) / 2, each term
+    <C, P> + eps KL(P | a b^T) with C = ||x - y||^2 (POT's `solve_sample`, `debias=True`).
+
+    Exactly n_iters log-domain Sinkhorn iterations per term (tol=-1 disables the early stop; the
+    resulting non-convergence warning is suppressed). grad="envelope" sets the gradient from the
+    converged plan with the plan held fixed.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Sinkhorn did not converge")
+        res = ot.solve_sample(
+            X_t, Y_t, a_t, b_t, reg=eps, max_iter=n_iters, tol=-1.0,
+            grad="envelope", debias=True,
+        )
+    return res.value
+
+
+def srot_divergence(X, Y, a, b, eps, L, seed, n_iters, gamma):
+    """Debiased SROT divergence OT(X, Y) - OT(X, X) / 2 - OT(Y, Y) / 2 (Nguyen 2026, Def. 2), each
+    term <C, P> + eps KL(P | R) with the dense reference R = (1 - gamma) P^SOT + gamma a b^T on every
+    pair (P^SOT from sot_plan_coo, the same slices as SinkSLOT).
+
+    Each term is POT's `solve` with the cost C - eps log(R / a b^T) and reference a b^T, which has the
+    same objective since R and a b^T both have total mass 1. (`solve`'s own `c` argument is not
+    passed to its Sinkhorn solver, so it cannot be used for R.) Exactly n_iters log-domain Sinkhorn
+    iterations per term; grad="envelope" holds the plan fixed and differentiates only C, with R
+    computed from detached points.
+    """
+    def term(Xp, Yp, ap, bp):
+        with torch.no_grad():
+            rows, cols, S = sot_plan_coo(Xp, Yp, ap, bp, L=L, seed=seed)
+            ref = torch.zeros(len(ap), len(bp), dtype=Xp.dtype, device=Xp.device)
+            ref.index_put_((rows, cols), S, accumulate=True)
+            ref = (1.0 - gamma) * ref + gamma * torch.outer(ap, bp)
+            shift = -eps * (ref / torch.outer(ap, bp)).log()
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Sinkhorn did not converge")
+            res = ot.solve(ot.dist(Xp, Yp) + shift, ap, bp, reg=eps, max_iter=n_iters, tol=-1.0,
+                           grad="envelope")
+        return res.value
+
+    return term(X, Y, a, b) - 0.5 * term(X, X, a, a) - 0.5 * term(Y, Y, b, b)
 
 DATA_DIR = Path(__file__).parent / "data"
 OUT_DIR = Path(__file__).parent / "outputs"
@@ -73,10 +96,7 @@ DEVICE = default_device()
 
 
 def load_density(fname):
-    """Grayscale density in [0,1]; row-flipped and inverted, matching Feydy et al. (2019).
-
-    Reads PIL's raw bytes straight into a torch tensor (torch.frombuffer), no numpy.
-    """
+    """Grayscale density in [0, 1], row-flipped and inverted as in Feydy et al. (2019)."""
     img = Image.open(fname).convert("L")
     w, h = img.size
     buf = torch.frombuffer(bytearray(img.tobytes()), dtype=torch.uint8).reshape(h, w)
@@ -86,7 +106,7 @@ def load_density(fname):
 
 
 def draw_samples(fname, n, rng, dtype=DTYPE, device="cpu"):
-    """`rng` is a torch.Generator (CPU); sampling happens on CPU, moved to `device` last."""
+    """n density-weighted pixel samples with sub-pixel jitter, scaled by DATA_SCALE; `rng` is a CPU torch.Generator."""
     A = load_density(fname)
     h, w = A.shape
     xg, yg = torch.meshgrid(torch.linspace(0, 1, h, dtype=torch.float64),
@@ -102,12 +122,7 @@ def draw_samples(fname, n, rng, dtype=DTYPE, device="cpu"):
 
 
 def exact_ot_cost(X, Y):
-    """Raw squared-W2 exact OT cost (not sqrt'd). X, Y: torch tensors, any device.
-
-    Calls POT directly (ot.dist, ot.emd2) rather than through vendor's
-    exact_ot/build_cost -- POT's own backend accepts torch tensors natively
-    (verified against 0.9.7), so no numpy round-trip is needed here at all.
-    """
+    """Exact W2^2 between uniform point clouds X and Y (POT's network simplex, float64, CPU)."""
     n, m = X.shape[0], Y.shape[0]
     Xc, Yc = X.detach().cpu().double(), Y.detach().cpu().double()
     a = torch.full((n,), 1.0 / n, dtype=torch.float64)
@@ -134,17 +149,19 @@ def run_flow(method, X0, Y, a_t, eps):
     for step in range(N_STEPS + 1):
         if method == "SinkSLOT":
             x_i_d = x_i.detach()
-            f32 = (to(t, DEVICE, torch.float32) for t in (x_i_d, Y, a_t, a_t))
-            g = to(slot_grad(*f32, eps, L, seed=0, n_iters=MAX_ITER), x_i_d.device, x_i_d.dtype)
+            # float64 (as reported): the torch backend, the only one that runs float64.
+            # float32: backend="auto", i.e. the fused kernels on this device where it has them.
+            g = slot_grad(x_i_d, Y, a_t, a_t, eps, L, seed=0, n_iters=MAX_ITER,
+                          backend="torch" if x_i_d.dtype == torch.float64 else "auto")
         else:
             x_i.requires_grad_(True)
             if method == "SOT":
                 loss = ot.sliced_wasserstein_distance(x_i, Y, p=2, **_sot_projections(x_i))
             elif method == "EOT":
-                loss = sinkhorn_divergence_torch_autograd(x_i, Y, eps, max_iter=MAX_ITER, tol=0.0)
+                loss = eot_divergence(x_i, Y, a_t, a_t, eps, n_iters=MAX_ITER)
             else:  # SROT
-                loss = sr_sinkhorn_divergence_torch_autograd(
-                    x_i, Y, eps, L=L, max_iter=MAX_ITER, tol=0.0, delta=DELTA_SROT)
+                loss = srot_divergence(
+                    x_i, Y, a_t, a_t, eps, L, seed=0, n_iters=MAX_ITER, gamma=DELTA_SROT)
             (g,) = torch.autograd.grad(loss, [x_i])
             x_i_d = x_i.detach()
 
@@ -161,11 +178,11 @@ def run_flow(method, X0, Y, a_t, eps):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--dtype", choices=("float64", "float32"), default="float64",
-                   help="precision of the SOT/EOT/SROT arms (and so their device)")
+                   help="precision of every arm, and so their device (float64: CUDA or CPU)")
     dtype = getattr(torch, p.parse_args().dtype)
     device = default_device(dtype)
-    print(f"gradient_flow/run.py: SinkSLOT on {describe(DEVICE)}; "
-          f"SOT/EOT/SROT in {dtype} on {device}")
+    sinkslot = "the torch backend" if dtype == torch.float64 else describe(device)
+    print(f"gradient_flow/run.py: every arm in {dtype} on {device}; SinkSLOT on {sinkslot}")
 
     rng = torch.Generator(device="cpu").manual_seed(1)
     X0 = draw_samples(DATA_DIR / "density_a.png", N, rng, dtype=dtype, device=device)
@@ -192,9 +209,7 @@ def main():
                 print(f"[{method} eps={eps:g}] step {step:>3}/{N_STEPS} "
                       f"W2={w2:.4f} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
-        # For every intermediate checkpoint, find the best (lowest) W2 across
-        # methods so its label can be bolded. Step 0 (shared start, identical
-        # for all methods) and step 50 (final step) are excluded.
+        # Lowest W2^2 per intermediate checkpoint (first and last steps excluded), shown in bold.
         best_method_at = {}
         for step in STEPS:
             if step in (0, N_STEPS):
@@ -240,9 +255,12 @@ def main():
                 if j == 0:
                     ax.set_ylabel(ROW_LABELS[method], fontsize=10)
         out = OUT_DIR / f"gradient_flow_eps_{eps:g}.pdf"
+        out_png = OUT_DIR / f"gradient_flow_eps_{eps:g}.png"
         fig.savefig(out, bbox_inches="tight", facecolor="white")
+        fig.savefig(out_png, bbox_inches="tight", facecolor="white", dpi=200)
         plt.close(fig)
         print(f"wrote {out}")
+        print(f"wrote {out_png}")
 
 
 if __name__ == "__main__":
